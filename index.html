@@ -99,7 +99,7 @@
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                         <path fill-rule="evenodd" d="M9.383 3.076A1 1 0 0110 4v12a1 1 0 01-1.707.707L4.586 13H2a1 1 0 01-1-1V8a1 1 0 011-1h2.586l3.707-3.707a1 1 0 011.09-.217zM14.657 2.929a1 1 0 011.414 0A9.972 9.972 0 0119 10a9.972 9.972 0 01-2.929 7.071 1 1 0 01-1.414-1.414A7.971 7.971 0 0017 10c0-2.21-.894-4.208-2.343-5.657a1 1 0 010-1.414zm-2.829 2.828a1 1 0 011.415 0A5.983 5.983 0 0115 10a5.984 5.984 0 01-1.757 4.243 1 1 0 01-1.415-1.415A3.984 3.984 0 0013 10a3.983 3.983 0 00-1.172-2.828 1 1 0 010-1.415z" clip-rule="evenodd" />
                     </svg>
-                    <span id="listen-text">聆聽內容</span>
+                    <span id="listen-text">粵語聆聽</span>
                 </button>
             </header>
 
@@ -584,6 +584,65 @@
         const TOTAL_DAYS = 31; // 12月共有31日
         let currentDay = 1;
         let currentUtterance = null;
+        let availableVoices = [];
+
+        /**
+         * 載入系統可用的語音清單（支援非同步載入的瀏覽器）
+         */
+        function loadVoices() {
+            if ('speechSynthesis' in window) {
+                availableVoices = window.speechSynthesis.getVoices();
+            }
+        }
+
+        /**
+         * 尋找裝置上最合適的廣東話（香港粵語）語音
+         * @returns {SpeechSynthesisVoice|null}
+         */
+        function findCantoneseVoice() {
+            const voices = availableVoices.length ? availableVoices : window.speechSynthesis.getVoices();
+            if (!voices || voices.length === 0) return null;
+
+            // 篩選所有廣東話 / 粵語語音（支援 zh-HK、yue 及常見粵語聲線名稱）
+            const cantoneseVoices = voices.filter((v) => {
+                const lang = (v.lang || '').toLowerCase().replace('_', '-');
+                const name = (v.name || '').toLowerCase();
+                return (
+                    lang === 'zh-hk' ||
+                    lang.startsWith('zh-hk-') ||
+                    lang === 'yue' ||
+                    lang.startsWith('yue-') ||
+                    name.includes('cantonese') ||
+                    name.includes('粵語') ||
+                    name.includes('廣東話') ||
+                    name.includes('hong kong') ||
+                    name.includes('香港') ||
+                    name.includes('sinji') ||
+                    name.includes('sin-ji') ||
+                    name.includes('hiumaan') ||
+                    name.includes('hiugaai') ||
+                    name.includes('wanlung')
+                );
+            });
+
+            if (cantoneseVoices.length === 0) return null;
+
+            // 優先挑選較自然的粵語語音（如微軟 HiuMaan/WanLung、蘋果 Sinji 或 Google 粵語）
+            const preferredVoice = cantoneseVoices.find((v) => {
+                const name = (v.name || '').toLowerCase();
+                return (
+                    name.includes('hiumaan') ||
+                    name.includes('wanlung') ||
+                    name.includes('sinji') ||
+                    name.includes('sin-ji') ||
+                    name.includes('google') ||
+                    name.includes('natural') ||
+                    name.includes('online')
+                );
+            });
+
+            return preferredVoice || cantoneseVoices[0];
+        }
 
         /**
          * 顯示非侵入式狀態提示訊息（不使用 alert）
@@ -611,7 +670,7 @@
             }
             const listenText = document.getElementById('listen-text');
             if (listenText) {
-                listenText.textContent = "聆聽內容";
+                listenText.textContent = "粵語聆聽";
             }
         }
 
@@ -730,16 +789,25 @@
                     .replace(/——/g, '，');
 
                 currentUtterance = new SpeechSynthesisUtterance(cleanText);
-                currentUtterance.lang = 'zh-TW';
-                currentUtterance.rate = 0.95; // 較舒緩的靈修語速
+                currentUtterance.lang = 'zh-HK'; // 設定為香港粵語（廣東話）
+                currentUtterance.rate = 0.92; // 較舒緩自然的廣東話靈修語速
                 currentUtterance.pitch = 1;
 
+                // 優先指定系統內的廣東話語音聲線，避免瀏覽器退回普通話
+                const cantoneseVoice = findCantoneseVoice();
+                if (cantoneseVoice) {
+                    currentUtterance.voice = cantoneseVoice;
+                    currentUtterance.lang = cantoneseVoice.lang || 'zh-HK';
+                } else if (window.speechSynthesis.getVoices().length > 0) {
+                    showStatusMessage('此裝置暫未偵測到廣東話語音包，系統將嘗試以 zh-HK 預設語音朗讀；如仍為普通話，請於裝置設定下載「香港粵語」語音。');
+                }
+
                 currentUtterance.onend = () => {
-                    document.getElementById('listen-text').textContent = "聆聽內容";
+                    document.getElementById('listen-text').textContent = "粵語聆聽";
                 };
 
                 currentUtterance.onerror = () => {
-                    document.getElementById('listen-text').textContent = "聆聽內容";
+                    document.getElementById('listen-text').textContent = "粵語聆聽";
                 };
 
                 window.speechSynthesis.speak(currentUtterance);
@@ -752,6 +820,12 @@
 
         // 初始化應用程式
         document.addEventListener('DOMContentLoaded', () => {
+            // 預先載入並監聽系統語音清單變化，確保能準確取得廣東話語音
+            loadVoices();
+            if ('speechSynthesis' in window && typeof window.speechSynthesis.onvoiceschanged !== 'undefined') {
+                window.speechSynthesis.onvoiceschanged = loadVoices;
+            }
+
             const today = new Date();
             let initialDay = 1;
 
