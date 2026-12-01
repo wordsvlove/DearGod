@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-TW">
+<html lang="zh-HK">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -583,8 +583,17 @@
 
         const TOTAL_DAYS = 31; // 12月共有31日
         let currentDay = 1;
-        let currentUtterance = null;
         let availableVoices = [];
+        let isReading = false;
+        let speechQueue = [];
+        let speechIndex = 0;
+        let speechSessionId = 0;
+        let activeUtterance = null; // 保留引用，避免 iOS / Safari 提前回收物件導致中斷
+        let statusTimer = null;
+
+        // 偵測是否為 iPhone / iPad（iOS WebKit）裝置
+        const isIOSDevice = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+            (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
         /**
          * 載入系統可用的語音清單（支援非同步載入的瀏覽器）
@@ -627,42 +636,52 @@
 
             if (cantoneseVoices.length === 0) return null;
 
+            // 在 iOS 上優先使用裝置本機語音（localService === true），避免遠端語音靜默失敗
+            const localCantonese = cantoneseVoices.filter((v) => v.localService);
+            const pool = (isIOSDevice && localCantonese.length > 0) ? localCantonese : cantoneseVoices;
+
             // 優先挑選較自然的粵語語音（如微軟 HiuMaan/WanLung、蘋果 Sinji 或 Google 粵語）
-            const preferredVoice = cantoneseVoices.find((v) => {
+            const preferredVoice = pool.find((v) => {
                 const name = (v.name || '').toLowerCase();
                 return (
-                    name.includes('hiumaan') ||
-                    name.includes('wanlung') ||
                     name.includes('sinji') ||
                     name.includes('sin-ji') ||
+                    name.includes('hiumaan') ||
+                    name.includes('wanlung') ||
                     name.includes('google') ||
                     name.includes('natural') ||
                     name.includes('online')
                 );
             });
 
-            return preferredVoice || cantoneseVoices[0];
+            return preferredVoice || pool[0];
         }
 
         /**
          * 顯示非侵入式狀態提示訊息（不使用 alert）
          */
-        function showStatusMessage(msg) {
+        function showStatusMessage(msg, duration = 4500) {
             const banner = document.getElementById('status-banner');
             if (!banner) return;
+            if (statusTimer) clearTimeout(statusTimer);
             banner.textContent = msg;
             banner.classList.remove('hidden');
-            setTimeout(() => {
+            statusTimer = setTimeout(() => {
                 banner.classList.add('hidden');
-            }, 4000);
+            }, duration);
         }
 
         /**
          * 停止當前語音播放並重設按鈕文字
          */
         function stopSpeech() {
+            speechSessionId++; // 使舊的朗讀佇列回呼失效
+            isReading = false;
+            speechQueue = [];
+            speechIndex = 0;
+            activeUtterance = null;
             try {
-                if ('speechSynthesis' in window && window.speechSynthesis.speaking) {
+                if ('speechSynthesis' in window && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) {
                     window.speechSynthesis.cancel();
                 }
             } catch (err) {
@@ -672,6 +691,115 @@
             if (listenText) {
                 listenText.textContent = "粵語聆聽";
             }
+        }
+
+        /**
+         * 將靈修全文拆分為短句陣列，徹底解決 iPhone Safari 長文本無法發聲或中途斷線的問題
+         * @param {Object} data - 當日靈修資料
+         * @param {number} day - 日期
+         * @returns {string[]}
+         */
+        function buildSpeechChunks(data, day) {
+            const rawSections = [
+                `2026年12月${day}日。`,
+                `${data.title}。`,
+                `今日經文。${data.verse}`,
+                `聖言反思。${data.theology}`,
+                `心靈觀照。${data.heart}`,
+                `生活實踐。${data.action}`,
+                `今日反思問題。${data.question}`,
+                `結束禱告。${data.prayer}`
+            ];
+
+            const chunks = [];
+            rawSections.forEach((section) => {
+                // 清理括號與不適合朗讀的符號
+                const cleaned = section
+                    .replace(/【.*?】/g, '')
+                    .replace(/\[.*?\]/g, '')
+                    .replace(/（.*?）/g, '')
+                    .replace(/\(.*?\)/g, '')
+                    .replace(/[:：]/g, '。')
+                    .replace(/——/g, '，')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+
+                if (!cleaned) return;
+
+                // 先按句號、問號、驚嘆號、分號斷句
+                const sentences = cleaned.match(/[^。！？；]+[。！？；]?/g) || [cleaned];
+                sentences.forEach((sentence) => {
+                    const s = sentence.trim();
+                    if (!s) return;
+
+                    // 若單句超過 70 字，再按逗號分段，確保 iOS 每段都能穩定播放
+                    if (s.length > 70) {
+                        const parts = s.match(/[^，、]+[，、]?/g) || [s];
+                        let buffer = '';
+                        parts.forEach((p) => {
+                            if ((buffer + p).length > 70 && buffer) {
+                                chunks.push(buffer.trim());
+                                buffer = p;
+                            } else {
+                                buffer += p;
+                            }
+                        });
+                        if (buffer.trim()) chunks.push(buffer.trim());
+                    } else {
+                        chunks.push(s);
+                    }
+                });
+            });
+
+            return chunks;
+        }
+
+        /**
+         * 依序朗讀佇列中的每一小段（支援 iOS Safari 連續播放）
+         */
+        function speakNextChunk(sessionId, cantoneseVoice) {
+            if (!isReading || sessionId !== speechSessionId) return;
+
+            if (speechIndex >= speechQueue.length) {
+                isReading = false;
+                activeUtterance = null;
+                const listenText = document.getElementById('listen-text');
+                if (listenText) {
+                    listenText.textContent = "粵語聆聽";
+                }
+                return;
+            }
+
+            const utterance = new SpeechSynthesisUtterance(speechQueue[speechIndex]);
+            utterance.lang = 'zh-HK';
+            utterance.rate = isIOSDevice ? 0.95 : 0.92;
+            utterance.pitch = 1;
+            utterance.volume = 1;
+
+            if (cantoneseVoice) {
+                utterance.voice = cantoneseVoice;
+                utterance.lang = cantoneseVoice.lang || 'zh-HK';
+            }
+
+            utterance.onend = () => {
+                if (!isReading || sessionId !== speechSessionId) return;
+                speechIndex++;
+                speakNextChunk(sessionId, cantoneseVoice);
+            };
+
+            utterance.onerror = (event) => {
+                if (sessionId !== speechSessionId) return;
+                // 若是使用者主動停止或切換日期導致的中斷，不顯示錯誤
+                if (event && (event.error === 'canceled' || event.error === 'interrupted')) {
+                    return;
+                }
+                console.error('語音分段播放失敗:', event ? event.error : 'unknown');
+                stopSpeech();
+                showStatusMessage('語音播放中斷，請確認 iPhone 機側靜音鍵已關閉並調高音量後重試。');
+            };
+
+            activeUtterance = utterance;
+            window.speechSynthesis.speak(utterance);
         }
 
         /**
@@ -751,7 +879,7 @@
         }
 
         /**
-         * 語音朗讀功能（Web Speech API）
+         * 語音朗讀功能（Web Speech API，已針對 iPhone / iOS 分段相容優化）
          */
         function toggleSpeech() {
             if (!('speechSynthesis' in window)) {
@@ -760,57 +888,36 @@
             }
 
             try {
-                if (window.speechSynthesis.speaking) {
+                if (isReading || window.speechSynthesis.speaking) {
                     stopSpeech();
                     return;
                 }
 
-                const data = devotionalData[currentDay];
-                document.getElementById('listen-text').textContent = "停止聆聽";
-
-                const fullText = `
-                    2026年12月${currentDay}日。
-                    ${data.title}。
-                    今日經文。${data.verse}。
-                    聖言反思。${data.theology}
-                    心靈觀照。${data.heart}
-                    生活實踐。${data.action}
-                    今日反思問題。${data.question}
-                    結束禱告。${data.prayer}
-                `;
-
-                // 清理不適合朗讀的括號與特殊符號
-                const cleanText = fullText
-                    .replace(/【.*?】/g, '')
-                    .replace(/\[.*?\]/g, '')
-                    .replace(/（.*?）/g, '')
-                    .replace(/\(.*?\)/g, '')
-                    .replace(/[:：]/g, '。')
-                    .replace(/——/g, '，');
-
-                currentUtterance = new SpeechSynthesisUtterance(cleanText);
-                currentUtterance.lang = 'zh-HK'; // 設定為香港粵語（廣東話）
-                currentUtterance.rate = 0.92; // 較舒緩自然的廣東話靈修語速
-                currentUtterance.pitch = 1;
-
-                // 優先指定系統內的廣東話語音聲線，避免瀏覽器退回普通話
-                const cantoneseVoice = findCantoneseVoice();
-                if (cantoneseVoice) {
-                    currentUtterance.voice = cantoneseVoice;
-                    currentUtterance.lang = cantoneseVoice.lang || 'zh-HK';
-                } else if (window.speechSynthesis.getVoices().length > 0) {
-                    showStatusMessage('此裝置暫未偵測到廣東話語音包，系統將嘗試以 zh-HK 預設語音朗讀；如仍為普通話，請於裝置設定下載「香港粵語」語音。');
+                // 若 iOS 處於暫停狀態，先嘗試恢復（避免啟動前呼叫 cancel 導致新語音被吞掉）
+                if (window.speechSynthesis.paused) {
+                    window.speechSynthesis.resume();
                 }
 
-                currentUtterance.onend = () => {
-                    document.getElementById('listen-text').textContent = "粵語聆聽";
-                };
+                const data = devotionalData[currentDay];
+                speechQueue = buildSpeechChunks(data, currentDay);
+                if (speechQueue.length === 0) return;
 
-                currentUtterance.onerror = () => {
-                    document.getElementById('listen-text').textContent = "粵語聆聽";
-                };
+                speechSessionId++;
+                const currentSession = speechSessionId;
+                isReading = true;
+                speechIndex = 0;
 
-                window.speechSynthesis.speak(currentUtterance);
+                document.getElementById('listen-text').textContent = "停止聆聽";
+
+                const cantoneseVoice = findCantoneseVoice();
+                if (isIOSDevice) {
+                    showStatusMessage('正在以 iPhone 粵語分段朗讀（如無聲，請關閉機側靜音鍵並調高音量）。', 5500);
+                } else if (!cantoneseVoice && window.speechSynthesis.getVoices().length > 0) {
+                    showStatusMessage('此裝置暫未偵測到廣東話語音包，系統將嘗試以 zh-HK 預設語音朗讀。');
+                }
+
+                // 必須在按鈕 click 事件內同步觸發第一段 speak()，才符合 iOS 音效解鎖限制
+                speakNextChunk(currentSession, cantoneseVoice);
             } catch (err) {
                 console.error('語音播放失敗:', err);
                 stopSpeech();
